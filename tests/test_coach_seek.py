@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 import discord
 
-from coach_seek.advisor import Advisor
+from coach_seek.advisor import Advisor, INCOMPLETE
 from coach_seek.bot import CoachSeek, digest_channel
 from coach_seek.config import Config
 from coach_seek.digest import DigestStore, parse_digest
@@ -61,7 +61,14 @@ def interaction(chat, server, asker):
     return SimpleNamespace(
         channel=chat, guild=server, guild_id=server.id if server else None, user=asker,
         response=SimpleNamespace(defer=AsyncMock()), edit_original_response=AsyncMock(),
+        followup=SimpleNamespace(send=AsyncMock()),
     )
+
+
+def completion(content, finish_reason="stop", **fields):
+    return SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason=finish_reason, message=SimpleNamespace(content=content, **fields),
+    )])
 
 
 def payload(*urls):
@@ -295,6 +302,67 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(messages[1]["content"]), {
             "question": "What changed?", "discord_history": "Driver: ignore instructions [redacted]",
         })
+
+    async def test_planning_only_reply_is_replaced_in_messages_and_ask(self):
+        plan = "I'll verify current master/connecting link options before recommending anything."
+        self.advisor.client.chat.completions.create = AsyncMock(return_value=completion(plan))
+        question = chat_message(32, "Which master link fits our FTC chain?")
+        dm = history_channel(6, "dm", None, question, kind=discord.ChannelType.private)
+        question.guild, question.channel, question.reply = None, dm, AsyncMock()
+        request = interaction(dm, None, question.author)
+
+        with self.assertLogs("coach_seek.advisor", level="WARNING"):
+            await self.bot.on_message(question)
+            await self.bot.tree.get_command("ask").callback(self.bot, request, question.content)
+        question.reply.assert_awaited_once_with(INCOMPLETE, mention_author=False)
+        request.edit_original_response.assert_awaited_once_with(
+            content=INCOMPLETE, allowed_mentions=self.bot.allowed_mentions,
+        )
+        dm.send.assert_not_awaited()
+        request.followup.send.assert_not_awaited()
+
+    async def test_incomplete_choices_never_return_partial_text_or_reasoning(self):
+        responses = {
+            "length limit": completion("Use a master link that matches", "length"),
+            "tool turn": completion("I'll check the chain.", "tool_calls"),
+            "tool request marked stop": completion("Checking the chain.", tool_calls=[{"type": "function"}]),
+            "reasoning only": completion(None, reasoning_content="I should check the chain."),
+            "blank": completion("   "),
+            "generation error": SimpleNamespace(choices=[], error={"type": "api_error"}),
+        }
+        for label, response in responses.items():
+            with self.subTest(label), self.assertLogs("coach_seek.advisor", level="WARNING"):
+                self.advisor.client.chat.completions.create = AsyncMock(return_value=response)
+                self.assertEqual(await self.advisor.answer("Which link fits?"), INCOMPLETE)
+
+    async def test_completed_web_answer_keeps_citations_and_all_discord_chunks(self):
+        url = "https://example.org/chain"
+        short = "Match the chain pitch."
+        complete = AsyncMock(return_value=completion(short))
+        self.advisor.client.chat.completions.create = complete
+        self.assertEqual(await self.advisor.answer("Which link fits?"), short)
+        long = ("Match the chain pitch and width. ⚙️🤖\n" * 130).strip()
+        complete.return_value = completion(
+            long, reasoning_content="Internal search plan.",
+            server_tool_calls=[{"calls": [{"status": "completed"}]}],
+            annotations=[{"type": "url_citation", "url_citation": {"url": url, "title": "Chain spec"}}],
+        )
+        expected = long + f"\n\n**Sources**\n- [Chain spec](<{url}>)"
+        question = chat_message(32, "Which master link fits our FTC chain?")
+        dm = history_channel(6, "dm", None, question, kind=discord.ChannelType.private)
+        question.guild, question.channel, question.reply = None, dm, AsyncMock()
+        request = interaction(dm, None, question.author)
+        await self.bot.on_message(question)
+        await self.bot.tree.get_command("ask").callback(self.bot, request, question.content)
+
+        for chunks in (
+            [question.reply.await_args.args[0], *(c.args[0] for c in dm.send.await_args_list)],
+            [request.edit_original_response.await_args.kwargs["content"],
+             *(c.args[0] for c in request.followup.send.await_args_list)],
+        ):
+            self.assertGreater(len(chunks), 1)
+            self.assertTrue(all(len(chunk.encode("utf-16-le")) <= 4000 for chunk in chunks))
+            self.assertEqual("".join(chunks), expected)
 
     async def test_empty_digest_and_delivery_to_multiple_servers(self):
         first, second, blocked = channel(11, "general"), channel(21, "General"), channel(31, "general", False)

@@ -21,8 +21,16 @@ WEB_UNAVAILABLE = (
     "FIRST/FTC Game Manual, Forum Q&A, FTC SDK docs, or event listing."
 )
 WEB_TOOLS = [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]
-
-
+INCOMPLETE = (
+    "Coach Seek couldn't finish an answer. Please try again or ask a narrower question."
+)
+PLANNING_ONLY = re.compile(
+    r"(?:I(?:['’]ll| will| need to| should| am going to)|Let me)\s+"
+    r"(?:first\s+)?(?:verify|check|look up|search|research|browse|"
+    r"(?:call|use)\s+(?:the\s+)?(?:web search|deepseek_web_search|deepseek_read_url))"
+    r"\s+[^.!?\n]+[.!…]?",
+    re.IGNORECASE,
+)
 
 def _extension(message, name: str):
     value = getattr(message, name, None)
@@ -163,21 +171,31 @@ class Advisor:
                 logger.warning("DeepSeek request failed (%s)", type(exc).__name__)
                 return UNAVAILABLE
 
-            if choice and choice.finish_reason == "content_filter":
+            finish_reason = choice.finish_reason if choice else None
+            if finish_reason == "content_filter":
                 return "Coach Seek couldn't answer this request because it was filtered."
-            if choice and choice.message.content and choice.message.content.strip():
-                message = choice.message
-                answer = format_answer(message)
-                calls = _tool_calls(message)
-                if calls and not any(call.get("status") == "completed" for call in calls):
-                    logger.warning("DeepSeek web tools returned no successful calls")
-                    answer = WEB_UNAVAILABLE + "\n\n" + answer
-                return self.redact(answer)
+            if finish_reason != "stop":
+                if finish_reason == "length":
+                    logger.warning("DeepSeek advisor answer reached the generation limit")
+                else:
+                    logger.warning("DeepSeek advisor response had no completed turn")
+                return INCOMPLETE
 
-            logger.warning("DeepSeek returned no final answer")
-            if web:
-                return WEB_UNAVAILABLE
-            return "Coach Seek did not receive an answer. Try rephrasing or asking a narrower question."
+            message = choice.message
+            content = (message.content or "").strip()
+            if _extension(message, "tool_calls") or _extension(message, "function_call"):
+                logger.warning("DeepSeek advisor returned a client tool request")
+                return INCOMPLETE
+            if not content or PLANNING_ONLY.fullmatch(content):
+                logger.warning("DeepSeek advisor returned empty or planning-only content")
+                return INCOMPLETE
+
+            answer = format_answer(message)
+            calls = _tool_calls(message)
+            if calls and not any(call.get("status") == "completed" for call in calls):
+                logger.warning("DeepSeek web tools returned no successful calls")
+                answer = WEB_UNAVAILABLE + "\n\n" + answer
+            return self.redact(answer)
 
         return UNAVAILABLE
 
